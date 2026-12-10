@@ -94,6 +94,11 @@ class Worker:
             destination=[self.node], timeout=3).stats() or {}
         return replies[self.node]['pool']
 
+    def active(self):
+        replies = tasks.app.control.inspect(
+            destination=[self.node], timeout=3).active() or {}
+        return replies.get(self.node, [])
+
     def read_log(self):
         return self.log.read_text(errors='replace')
 
@@ -364,8 +369,9 @@ def test_warm_shutdown_finishes_in_flight_jobs(make_worker):
 def test_cold_shutdown_cancels_in_flight_jobs(make_worker):
     w = make_worker('-c', '1', '--aconcurrency=2')
     rs = [w.send(tasks.asleep, 30) for _ in range(2)]
+    # A request is cancelled once its process has accepted it.
     deadline = time.monotonic() + 10
-    while w.pool_stats()['free-slots']['async'] > 0:
+    while len(w.active()) < 2:
         assert time.monotonic() < deadline
         time.sleep(0.1)
     start = time.monotonic()
