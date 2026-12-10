@@ -14,6 +14,7 @@ from kombu.asynchronous import Hub
 from kombu.asynchronous.semaphore import LaxBoundedSemaphore
 
 import t.skip
+from celery import signals
 from celery.app.trace import get_task_awaiter, set_task_awaiter
 
 pytestmark = t.skip.if_win32
@@ -430,6 +431,65 @@ class test_AsyncWorkloop:
         worker._shutdown.set()
         thread.join(5)
         assert not thread.is_alive()
+
+    def test_loop_signals(self, worker, caplog):
+        events = []
+
+        async def on_init(sender, pid, **kwargs):
+            await asyncio.sleep(0.05)
+            events.append(('init', pid, asyncio.get_running_loop()))
+
+        def on_init_sync(**kwargs):
+            events.append(('init-sync',))
+
+        async def on_shutdown(pid, **kwargs):
+            await asyncio.sleep(0.05)
+            events.append(('shutdown', pid, asyncio.get_running_loop()))
+
+        async def on_shutdown_raises(**kwargs):
+            raise ValueError('boom')
+
+        async def job():
+            events.append(('job', None, asyncio.get_running_loop()))
+            return 1
+
+        receivers = [(signals.worker_process_loop_init, on_init),
+                     (signals.worker_process_loop_init, on_init_sync),
+                     (signals.worker_process_loop_shutdown, on_shutdown_raises),
+                     (signals.worker_process_loop_shutdown, on_shutdown)]
+        for sig, receiver in receivers:
+            sig.connect(receiver, weak=False)
+        try:
+            workloop, thread, result = start_loop(worker)
+            worker.send_task(1, run_awaited, job)
+            worker.send_sentinel()
+            thread.join(5)
+        finally:
+            for sig, receiver in receivers:
+                sig.disconnect(receiver)
+        assert not thread.is_alive()
+        assert result['exit'] == EX_OK
+        assert readies(worker.outq.messages) == {1: (True, 1)}
+        assert [e[0] for e in events] == ['init-sync', 'init', 'job', 'shutdown']
+        assert {e[2] for e in events if len(e) == 3} == {workloop.loop}
+        assert events[1][1] == events[3][1] == 1234
+        assert 'boom' in caplog.text
+
+    def test_shutdown_sentinel_during_loop_init(self, worker):
+        worker._shutdown = threading.Event()
+
+        async def on_init(**kwargs):
+            worker._shutdown.set()
+            await asyncio.sleep(0.3)
+
+        signals.worker_process_loop_init.connect(on_init, weak=False)
+        try:
+            workloop, thread, result = start_loop(worker)
+            thread.join(5)
+        finally:
+            signals.worker_process_loop_init.disconnect(on_init)
+        assert not thread.is_alive()
+        assert result['exit'] == EX_OK
 
     def test_awaiter_in_loop_thread_raises(self, worker):
         async def nested():

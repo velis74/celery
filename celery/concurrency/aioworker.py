@@ -14,6 +14,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import errno
+import inspect
 import os
 import pickle
 import queue
@@ -30,9 +31,11 @@ from billiard.einfo import ExceptionInfo
 from billiard.exceptions import SoftTimeLimitExceeded, Terminated, TimeLimitExceeded
 from billiard.pool import ACK, EX_OK, EX_RECYCLE, READY, TASK, MaybeEncodingError
 
+from celery import signals
 from celery.app.trace import get_task_awaiter, set_task_awaiter
 from celery.utils.log import get_logger
 
+from . import prefork
 from .asynpool import Worker
 
 __all__ = (
@@ -269,6 +272,8 @@ class AsyncWorkloop:
         self.synqW_fd = worker.synqW_fd
         self.jobs = {}
         self.accepting = True
+        # True while the loop reads jobs: the loop signals run outside it.
+        self.serving = False
         self.exitcode = EX_OK
         self.memory_limit = getattr(worker, 'memory_limit', None)
         self.memory_reported = False
@@ -303,17 +308,24 @@ class AsyncWorkloop:
             watchdog.start()
         clean = False
         try:
+            loop.call_soon(self._heartbeat)
+            loop.run_until_complete(
+                self.send_loop_signal(signals.worker_process_loop_init))
             self._add_reader(self.worker.inq._reader.fileno(),
                              self.on_task_messages)
             if self.worker.synq is not None:
                 self._add_reader(self.worker.synq._reader.fileno(),
                                  self.on_control_messages)
-            loop.call_soon(self._heartbeat)
+            self.serving = True
             loop.run_forever()
             while self.accepting or self.jobs:
                 logger.error('A task stopped the event loop of process %s; '
                              'restarting it.', self.pid)
                 loop.run_forever()
+            self.serving = False
+            self._remove_readers()
+            loop.run_until_complete(
+                self.send_loop_signal(signals.worker_process_loop_shutdown))
             clean = True
         finally:
             set_task_awaiter(previous_awaiter)
@@ -324,6 +336,22 @@ class AsyncWorkloop:
             self.writer.stop(None if clean else self.writer_stop_timeout)
             loop.close()
         return self.exitcode
+
+    async def send_loop_signal(self, signal_):
+        """Send ``signal_`` and await the awaitables its handlers return.
+
+        Handlers run in receiver order; an exception is logged, as
+        :meth:`~celery.utils.dispatch.Signal.send` logs it for a sync handler.
+        """
+        responses = signal_.send(sender=prefork._process_hostname,
+                                 pid=self.pid)
+        for receiver, response in responses:
+            if inspect.isawaitable(response):
+                try:
+                    await response
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.exception('Signal handler %r raised: %r',
+                                     receiver, exc)
 
     def _add_reader(self, fd, callback):
         os.set_blocking(fd, False)
@@ -359,7 +387,7 @@ class AsyncWorkloop:
     def _heartbeat(self):
         self.last_beat = monotonic()
         sentinel = self.worker._shutdown
-        if sentinel is not None and sentinel.is_set():
+        if self.serving and sentinel is not None and sentinel.is_set():
             self.stop_accepting()
         self.loop.call_later(self.heartbeat_interval, self._heartbeat)
 

@@ -376,6 +376,16 @@ def test_cold_shutdown_cancels_in_flight_jobs(make_worker):
     assert all(r.state != 'SUCCESS' for r in rs)
 
 
+def test_loop_signals(make_worker, tmp_path, monkeypatch):
+    log = tmp_path / 'loop-client.log'
+    monkeypatch.setenv('ASYNC_TEST_LOOP_CLIENT_LOG', str(log))
+    w = make_worker('-c', '1', '--aconcurrency=2')
+    (state, (bound, pid)), = results([w.send(tasks.aloop_client)])
+    assert state == 'SUCCESS' and bound
+    assert w.stop() == 0
+    assert log.read_text().split() == [str(pid)]
+
+
 def test_worker_without_aconcurrency(make_worker):
     w = make_worker('-c', '1')
     assert '1 (prefork)' in w.read_log()

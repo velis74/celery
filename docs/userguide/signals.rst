@@ -684,6 +684,46 @@ Provides arguments:
 
     The exitcode that'll be used when the child process exits.
 
+.. signal:: worker_process_loop_init
+
+``worker_process_loop_init``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Dispatched on the event loop of each async pool process (a worker started
+with :option:`--aconcurrency <celery worker --aconcurrency>`) before the
+process takes its first task, after :signal:`worker_process_init`. A handler
+may be a coroutine function: the process awaits the returned coroutines one
+after another, in the order the handlers were connected. An exception raised
+by a handler is logged.
+
+The sender is the host name of the worker the process belongs to, as for
+:signal:`worker_process_init`.
+
+Provides arguments:
+
+* ``pid``
+
+    The pid of the async process.
+
+.. signal:: worker_process_loop_shutdown
+
+``worker_process_loop_shutdown``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Dispatched on the event loop of each async pool process after its last task
+has ended and before the loop is closed, followed by
+:signal:`worker_process_shutdown`. Handlers are called and awaited as for
+:signal:`worker_process_loop_init`. A process that is killed does not send
+it.
+
+The sender is the host name of the worker the process belongs to.
+
+Provides arguments:
+
+* ``pid``
+
+    The pid of the async process.
+
 .. signal:: worker_shutdown
 
 ``worker_shutdown``

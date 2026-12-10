@@ -12,7 +12,7 @@ import time
 from celery import Celery
 from celery.concurrency import current_process_capacity, current_process_kind
 from celery.exceptions import SoftTimeLimitExceeded
-from celery.signals import worker_process_init
+from celery.signals import worker_process_init, worker_process_loop_init, worker_process_loop_shutdown
 
 BROKER = os.environ.get('ASYNC_TEST_BROKER', 'redis://127.0.0.1:6390/0')
 BACKEND = os.environ.get('ASYNC_TEST_BACKEND', 'redis://127.0.0.1:6390/1')
@@ -133,6 +133,37 @@ def process_kind():
 async def aprocess_kind():
     await asyncio.sleep(0)
     return [current_process_kind(), current_process_capacity()]
+
+
+# A client bound to the event loop of an async process: opened by
+# worker_process_loop_init, closed by worker_process_loop_shutdown, which
+# appends the process id to the file in ASYNC_TEST_LOOP_CLIENT_LOG.
+_loop_client = None
+
+
+@worker_process_loop_init.connect
+async def open_loop_client(**kwargs):
+    global _loop_client
+    await asyncio.sleep(0)
+    _loop_client = asyncio.get_running_loop()
+
+
+@worker_process_loop_shutdown.connect
+async def close_loop_client(pid, **kwargs):
+    global _loop_client
+    await asyncio.sleep(0)
+    path = os.environ.get('ASYNC_TEST_LOOP_CLIENT_LOG')
+    if path and _loop_client is asyncio.get_running_loop():
+        with open(path, 'a') as log:
+            log.write(f'{pid}\n')
+    _loop_client = None
+
+
+@app.task
+async def aloop_client():
+    """Whether the loop client is bound to the loop running the task."""
+    await asyncio.sleep(0)
+    return [_loop_client is asyncio.get_running_loop(), os.getpid()]
 
 
 @app.task
