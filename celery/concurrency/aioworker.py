@@ -309,8 +309,9 @@ class AsyncWorkloop:
         clean = False
         try:
             loop.call_soon(self._heartbeat)
-            loop.run_until_complete(
-                self.send_loop_signal(signals.worker_process_loop_init))
+            loop.run_until_complete(self.send_loop_signal(
+                signals.worker_process_loop_init,
+                timeout=self.worker.loop_init_timeout))
             self._add_reader(self.worker.inq._reader.fileno(),
                              self.on_task_messages)
             if self.worker.synq is not None:
@@ -337,21 +338,35 @@ class AsyncWorkloop:
             loop.close()
         return self.exitcode
 
-    async def send_loop_signal(self, signal_):
-        """Send ``signal_`` and await the awaitables its handlers return.
+    async def send_loop_signal(self, signal_, timeout=None):
+        """Send ``signal_``: call each handler and await what it returns.
 
-        Handlers run in receiver order; an exception is logged, as
-        :meth:`~celery.utils.dispatch.Signal.send` logs it for a sync handler.
+        Handlers run one after another, in the order they were connected.
+        An exception raised by a handler is logged. Once ``timeout`` seconds
+        have passed, the awaited handler is cancelled and the handlers after
+        it are skipped.
         """
-        responses = signal_.send(sender=prefork._process_hostname,
-                                 pid=self.pid)
-        for receiver, response in responses:
-            if inspect.isawaitable(response):
-                try:
-                    await response
-                except Exception as exc:  # pylint: disable=broad-except
-                    logger.exception('Signal handler %r raised: %r',
-                                     receiver, exc)
+        sender = prefork._process_hostname
+        deadline = None if timeout is None else monotonic() + timeout
+        for receiver in signal_._live_receivers(sender):
+            try:
+                response = receiver(signal=signal_, sender=sender,
+                                    pid=self.pid)
+                if inspect.isawaitable(response):
+                    await asyncio.wait_for(
+                        response,
+                        None if deadline is None else max(deadline - monotonic(), 0))
+                elif deadline is not None and monotonic() > deadline:
+                    raise asyncio.TimeoutError()
+            except (Exception, asyncio.CancelledError) as exc:  # pylint: disable=broad-except
+                if (isinstance(exc, asyncio.TimeoutError) and
+                        deadline is not None and monotonic() >= deadline):
+                    logger.error('Handlers of %s in process %s did not '
+                                 'finish within %s seconds; the rest are '
+                                 'skipped.', signal_.name, self.pid, timeout)
+                    return
+                logger.exception('Signal handler %r raised: %r',
+                                 receiver, exc)
 
     def _add_reader(self, fd, callback):
         os.set_blocking(fd, False)
@@ -556,17 +571,19 @@ class AsyncWorker(Worker):
     Workloop = AsyncWorkloop
 
     def __init__(self, *args, capacity=1, block_warning=1.0,
-                 memory_limit=None, **kwargs):
+                 memory_limit=None, loop_init_timeout=None, **kwargs):
         self.capacity = capacity
         self.block_warning = block_warning
         self.memory_limit = memory_limit
+        self.loop_init_timeout = loop_init_timeout
         super().__init__(*args, **kwargs)
 
     def __reduce__(self):
         cls, args = super().__reduce__()
         return partial(cls, capacity=self.capacity,
                        block_warning=self.block_warning,
-                       memory_limit=self.memory_limit), args
+                       memory_limit=self.memory_limit,
+                       loop_init_timeout=self.loop_init_timeout), args
 
     def after_fork(self):
         super().after_fork()

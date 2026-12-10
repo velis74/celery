@@ -691,10 +691,12 @@ Provides arguments:
 
 Dispatched on the event loop of each async pool process (a worker started
 with :option:`--aconcurrency <celery worker --aconcurrency>`) before the
-process takes its first task, after :signal:`worker_process_init`. A handler
-may be a coroutine function: the process awaits the returned coroutines one
-after another, in the order the handlers were connected. An exception raised
-by a handler is logged.
+process starts its first task, after :signal:`worker_process_init`. The
+handlers run one after another, in the order they were connected; a handler
+may be a coroutine function, which the process awaits before it calls the
+next handler. An exception raised by a handler is logged. Handlers still
+running after :setting:`worker_proc_alive_timeout` seconds are cancelled and
+the remaining ones are skipped.
 
 The sender is the host name of the worker the process belongs to, as for
 :signal:`worker_process_init`.
@@ -713,8 +715,8 @@ Provides arguments:
 Dispatched on the event loop of each async pool process after its last task
 has ended and before the loop is closed, followed by
 :signal:`worker_process_shutdown`. Handlers are called and awaited as for
-:signal:`worker_process_loop_init`. A process that is killed does not send
-it.
+:signal:`worker_process_loop_init`, without a time limit. A process that is
+killed or whose event loop ends abnormally does not send it.
 
 The sender is the host name of the worker the process belongs to.
 

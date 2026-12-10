@@ -417,12 +417,12 @@ Event loop signals
 ------------------
 
 An async process sends :signal:`worker_process_loop_init` on its event loop
-before it takes its first task, and :signal:`worker_process_loop_shutdown` on
-the loop after its last task has ended, before the loop is closed. A handler
-may be a coroutine function; the process awaits the coroutines of the
-handlers one after another, in the order they were connected. Clients bound
-to the event loop, such as a database connection pool or an HTTP session, are
-opened and closed there:
+before it starts its first task, and :signal:`worker_process_loop_shutdown`
+on the loop after its last task has ended, before the loop is closed. The
+handlers run one after another, in the order they were connected; a handler
+may be a coroutine function, which the process awaits before it calls the
+next handler. Clients bound to the event loop, such as a database connection
+pool or an HTTP session, are opened and closed there:
 
 .. code-block:: python
 
@@ -444,11 +444,16 @@ opened and closed there:
     async def close_pool(**kwargs):
         await pool.close()
 
-An exception raised by a handler is logged; the process goes on. A process
-that is killed, for example when it exceeds
-:setting:`worker_async_recycle_timeout`, does not send
-:signal:`worker_process_loop_shutdown`. Prefork processes send neither
-signal.
+An exception raised by a handler, :exc:`asyncio.CancelledError` included, is
+logged; the process goes on. The handlers of
+:signal:`worker_process_loop_init` have :setting:`worker_proc_alive_timeout`
+seconds (4 by default) to finish: then the running handler is cancelled, the
+remaining handlers are skipped, an error is logged and the process starts
+its tasks. Tasks the worker sends to the process in the meantime wait. A
+process that is killed, for example when it exceeds
+:setting:`worker_async_recycle_timeout`, or whose event loop ends
+abnormally does not send :signal:`worker_process_loop_shutdown`. Prefork
+processes send neither signal.
 
 .. _async-blocking:
 

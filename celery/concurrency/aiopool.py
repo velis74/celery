@@ -36,7 +36,7 @@ from billiard.queues import _SimpleQueue
 from celery.utils.log import get_logger
 
 from .aioworker import CANCEL, CANCEL_HARD, CANCEL_SOFT, CANCEL_TERMINATE, RECYCLE_REQUEST, STOP, AsyncWorker
-from .asynpool import SCHED_STRATEGY_FAIR, AsynPool, ResultHandler
+from .asynpool import PROC_ALIVE_TIMEOUT, SCHED_STRATEGY_FAIR, AsynPool, ResultHandler
 
 __all__ = ('AsyncAsynPool',)
 
@@ -130,9 +130,13 @@ class AsyncAsynPool(AsynPool):
         # the same time and never exit on their own.
         self.max_tasks_per_child = kwargs.pop('maxtasksperchild', None)
         self.max_memory_per_child = kwargs.pop('max_memory_per_child', None)
+        proc_alive_timeout = kwargs.get('proc_alive_timeout')
         self.Worker = partial(AsyncWorker, capacity=capacity,
                               block_warning=block_warning,
-                              memory_limit=self.max_memory_per_child)
+                              memory_limit=self.max_memory_per_child,
+                              loop_init_timeout=(
+                                  PROC_ALIVE_TIMEOUT if proc_alive_timeout is None
+                                  else proc_alive_timeout))
         kwargs['sched_strategy'] = SCHED_STRATEGY_FAIR
         super().__init__(processes, *args, **kwargs)
         if self._timeout_handler is not None:

@@ -77,6 +77,7 @@ class FakeWorker:
         self.outq = RecordingQueue()
         self.capacity = capacity
         self.block_warning = block_warning
+        self.loop_init_timeout = None
         self.inqW_fd = 101
         self.synqW_fd = 102
         self._shutdown = None
@@ -470,10 +471,69 @@ class test_AsyncWorkloop:
         assert not thread.is_alive()
         assert result['exit'] == EX_OK
         assert readies(worker.outq.messages) == {1: (True, 1)}
-        assert [e[0] for e in events] == ['init-sync', 'init', 'job', 'shutdown']
+        assert [e[0] for e in events] == ['init', 'init-sync', 'job', 'shutdown']
         assert {e[2] for e in events if len(e) == 3} == {workloop.loop}
-        assert events[1][1] == events[3][1] == 1234
+        assert events[0][1] == events[3][1] == 1234
         assert 'boom' in caplog.text
+
+    def test_loop_signal_handlers_run_in_connection_order(self, worker):
+        events = []
+
+        async def first(**kwargs):
+            await asyncio.sleep(0.05)
+            events.append('async')
+
+        def second(**kwargs):
+            events.append('sync')
+
+        async def cancelled(**kwargs):
+            raise asyncio.CancelledError()
+
+        receivers = [first, cancelled, second]
+        for receiver in receivers:
+            signals.worker_process_loop_init.connect(receiver, weak=False)
+        try:
+            workloop, thread, result = start_loop(worker)
+            worker.send_task(1, run_awaited, sleep_and_return, 0, 'x')
+            worker.send_sentinel()
+            thread.join(5)
+        finally:
+            for receiver in receivers:
+                signals.worker_process_loop_init.disconnect(receiver)
+        assert not thread.is_alive()
+        assert result['exit'] == EX_OK
+        assert events == ['async', 'sync']
+        assert readies(worker.outq.messages) == {1: (True, 'x')}
+
+    def test_loop_init_timeout(self, worker, caplog):
+        worker.loop_init_timeout = 0.2
+        events = []
+
+        async def hangs(**kwargs):
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                events.append('cancelled')
+                raise
+
+        def skipped(**kwargs):
+            events.append('skipped handler ran')
+
+        receivers = [hangs, skipped]
+        for receiver in receivers:
+            signals.worker_process_loop_init.connect(receiver, weak=False)
+        try:
+            workloop, thread, result = start_loop(worker)
+            worker.send_task(1, run_awaited, sleep_and_return, 0, 'x')
+            worker.send_sentinel()
+            thread.join(5)
+        finally:
+            for receiver in receivers:
+                signals.worker_process_loop_init.disconnect(receiver)
+        assert not thread.is_alive()
+        assert events == ['cancelled']
+        assert readies(worker.outq.messages) == {1: (True, 'x')}
+        assert 'did not finish within 0.2 seconds' in caplog.text
 
     def test_shutdown_sentinel_during_loop_init(self, worker):
         worker._shutdown = threading.Event()
@@ -609,13 +669,13 @@ class test_AsyncWorker:
             q._reader.fileno.return_value = 10
             q._writer.fileno.return_value = 11
         return aioworker.AsyncWorker(inq, outq, synq, capacity=7,
-                                     block_warning=0.5)
+                                     block_warning=0.5, loop_init_timeout=3)
 
     def test_reduce_keeps_options(self):
         w = self.make_worker()
         fun, args = w.__reduce__()
         assert fun.keywords == {'capacity': 7, 'block_warning': 0.5,
-                                'memory_limit': None}
+                                'memory_limit': None, 'loop_init_timeout': 3}
         assert fun.func is aioworker.AsyncWorker
 
     def test_after_fork_ignores_soft_timeout_signal(self):
@@ -681,7 +741,8 @@ class test_AsyncAsynPool:
         assert apool.capacity == 2
         assert apool.sched_strategy == aiopool.SCHED_STRATEGY_FAIR
         assert apool.Worker.keywords == {'capacity': 2, 'block_warning': 1.0,
-                                         'memory_limit': None}
+                                         'memory_limit': None,
+                                         'loop_init_timeout': 4.0}
         assert apool.recycle_timeout == 30.0
         assert apool._timeout_handler.pool is apool
         assert all(q[2] is not None for q in apool._queues)
