@@ -451,6 +451,14 @@ class AsyncAsynPool(AsynPool):
         else:
             self._hub.call_soon(self._cancel_terminated, proc)
 
+    def close(self):
+        # A cold shutdown terminates its requests and then joins the pool
+        # without running the hub, so their deferred cancels are sent here.
+        if self._state == RUN:
+            for proc in list(self._pool):
+                self._cancel_terminated(proc)
+        super().close()
+
     def _cancel_terminated(self, proc):
         for job_id in tuple(proc._aio_jobs):
             job = self._cache.get(job_id)

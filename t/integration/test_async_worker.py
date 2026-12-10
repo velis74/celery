@@ -361,6 +361,21 @@ def test_warm_shutdown_finishes_in_flight_jobs(make_worker):
     assert all(state == 'SUCCESS' for state, _ in results(rs, timeout=10))
 
 
+def test_cold_shutdown_cancels_in_flight_jobs(make_worker):
+    w = make_worker('-c', '1', '--aconcurrency=2')
+    rs = [w.send(tasks.asleep, 30) for _ in range(2)]
+    deadline = time.monotonic() + 10
+    while w.pool_stats()['free-slots']['async'] > 0:
+        assert time.monotonic() < deadline
+        time.sleep(0.1)
+    start = time.monotonic()
+    w.proc.send_signal(signal.SIGQUIT)
+    w.proc.wait(WORKER_STOP_TIMEOUT)
+    assert time.monotonic() - start < 10
+    assert 'Error on terminating' not in w.read_log()
+    assert all(r.state != 'SUCCESS' for r in rs)
+
+
 def test_worker_without_aconcurrency(make_worker):
     w = make_worker('-c', '1')
     assert '1 (prefork)' in w.read_log()

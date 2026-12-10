@@ -773,6 +773,24 @@ class test_AsyncAsynPool:
         apool.terminate_job(4242, 9)
         apool._cancel_terminated.assert_called_once_with(proc)
 
+    def test_close_sends_deferred_cancels(self, apool):
+        # Cold shutdown: terminate_job defers to the hub, then the pool is
+        # closed and joined without the hub running.
+        apool._hub = Mock(name='hub')
+        proc = FakeProc(5, pid=4242)
+        apool._pool = [proc]
+        job = ApplyResult(apool._cache, None)
+        proc._aio_jobs.add(job._job)
+        apool.send_cancel = Mock()
+        apool.terminate_job(4242, 15)
+        job.terminate(15)
+        apool.close()
+        apool.send_cancel.assert_called_once_with(
+            proc, job._job, aioworker.CANCEL_TERMINATE, 15)
+        apool.send_cancel.reset_mock()
+        apool.close()
+        apool.send_cancel.assert_not_called()
+
     def test_send_control_writes_frames(self, apool):
         pipe = Pipe()
         try:
