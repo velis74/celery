@@ -375,7 +375,10 @@ result. So:
   values set in a coroutine are shared by all tasks of the process, as they
   all run in the event loop thread.
 - :signal:`worker_process_init` and :signal:`worker_process_shutdown` are
-  sent in async processes too.
+  sent in async processes too, outside the event loop: the loop does not
+  exist yet when :signal:`worker_process_init` is sent and is closed when
+  :signal:`worker_process_shutdown` is sent. Clients bound to the loop are
+  opened and closed in :ref:`event loop signal <async-loop-signals>` handlers.
 
 .. _async-process-kind:
 
@@ -407,6 +410,50 @@ use them; :signal:`worker_process_init` handlers and tasks can:
             db.connect_async(pool_size=current_process_capacity())
         else:
             db.connect()
+
+.. _async-loop-signals:
+
+Event loop signals
+------------------
+
+An async process sends :signal:`worker_process_loop_init` on its event loop
+before it starts its first task, and :signal:`worker_process_loop_shutdown`
+on the loop after its last task has ended, before the loop is closed. The
+handlers run one after another, in the order they were connected; a handler
+may be a coroutine function, which the process awaits before it calls the
+next handler. Clients bound to the event loop, such as a database connection
+pool or an HTTP session, are opened and closed there:
+
+.. code-block:: python
+
+    import asyncpg
+
+    from celery.concurrency import current_process_capacity
+    from celery.signals import worker_process_loop_init, worker_process_loop_shutdown
+
+    pool = None
+
+
+    @worker_process_loop_init.connect
+    async def open_pool(**kwargs):
+        global pool
+        pool = await asyncpg.create_pool(DSN, max_size=current_process_capacity())
+
+
+    @worker_process_loop_shutdown.connect
+    async def close_pool(**kwargs):
+        await pool.close()
+
+An exception raised by a handler, :exc:`asyncio.CancelledError` included, is
+logged; the process goes on. The handlers of
+:signal:`worker_process_loop_init` have :setting:`worker_proc_alive_timeout`
+seconds (4 by default) to finish: then the running handler is cancelled, the
+remaining handlers are skipped, an error is logged and the process starts
+its tasks. Tasks the worker sends to the process in the meantime wait. A
+process that is killed, for example when it exceeds
+:setting:`worker_async_recycle_timeout`, or whose event loop ends
+abnormally does not send :signal:`worker_process_loop_shutdown`. Prefork
+processes send neither signal.
 
 .. _async-blocking:
 
@@ -565,6 +612,12 @@ Shutdown
 On warm shutdown (:data:`signal.SIGTERM`), async processes stop taking new
 tasks and exit once their running tasks have finished. The worker waits for
 both kinds of processes.
+
+On cold shutdown (:data:`signal.SIGQUIT`, or a second :kbd:`Control-c`),
+also during a warm shutdown, the coroutines of running async tasks are
+cancelled with :exc:`~billiard.exceptions.Terminated`, as with
+``revoke(terminate=True)``, and the worker cancels the tasks as it cancels
+those of prefork processes.
 
 .. _async-django:
 

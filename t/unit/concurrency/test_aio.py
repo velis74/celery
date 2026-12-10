@@ -14,6 +14,7 @@ from kombu.asynchronous import Hub
 from kombu.asynchronous.semaphore import LaxBoundedSemaphore
 
 import t.skip
+from celery import signals
 from celery.app.trace import get_task_awaiter, set_task_awaiter
 
 pytestmark = t.skip.if_win32
@@ -76,6 +77,7 @@ class FakeWorker:
         self.outq = RecordingQueue()
         self.capacity = capacity
         self.block_warning = block_warning
+        self.loop_init_timeout = None
         self.inqW_fd = 101
         self.synqW_fd = 102
         self._shutdown = None
@@ -431,6 +433,124 @@ class test_AsyncWorkloop:
         thread.join(5)
         assert not thread.is_alive()
 
+    def test_loop_signals(self, worker, caplog):
+        events = []
+
+        async def on_init(sender, pid, **kwargs):
+            await asyncio.sleep(0.05)
+            events.append(('init', pid, asyncio.get_running_loop()))
+
+        def on_init_sync(**kwargs):
+            events.append(('init-sync',))
+
+        async def on_shutdown(pid, **kwargs):
+            await asyncio.sleep(0.05)
+            events.append(('shutdown', pid, asyncio.get_running_loop()))
+
+        async def on_shutdown_raises(**kwargs):
+            raise ValueError('boom')
+
+        async def job():
+            events.append(('job', None, asyncio.get_running_loop()))
+            return 1
+
+        receivers = [(signals.worker_process_loop_init, on_init),
+                     (signals.worker_process_loop_init, on_init_sync),
+                     (signals.worker_process_loop_shutdown, on_shutdown_raises),
+                     (signals.worker_process_loop_shutdown, on_shutdown)]
+        for sig, receiver in receivers:
+            sig.connect(receiver, weak=False)
+        try:
+            workloop, thread, result = start_loop(worker)
+            worker.send_task(1, run_awaited, job)
+            worker.send_sentinel()
+            thread.join(5)
+        finally:
+            for sig, receiver in receivers:
+                sig.disconnect(receiver)
+        assert not thread.is_alive()
+        assert result['exit'] == EX_OK
+        assert readies(worker.outq.messages) == {1: (True, 1)}
+        assert [e[0] for e in events] == ['init', 'init-sync', 'job', 'shutdown']
+        assert {e[2] for e in events if len(e) == 3} == {workloop.loop}
+        assert events[0][1] == events[3][1] == 1234
+        assert 'boom' in caplog.text
+
+    def test_loop_signal_handlers_run_in_connection_order(self, worker):
+        events = []
+
+        async def first(**kwargs):
+            await asyncio.sleep(0.05)
+            events.append('async')
+
+        def second(**kwargs):
+            events.append('sync')
+
+        async def cancelled(**kwargs):
+            raise asyncio.CancelledError()
+
+        receivers = [first, cancelled, second]
+        for receiver in receivers:
+            signals.worker_process_loop_init.connect(receiver, weak=False)
+        try:
+            workloop, thread, result = start_loop(worker)
+            worker.send_task(1, run_awaited, sleep_and_return, 0, 'x')
+            worker.send_sentinel()
+            thread.join(5)
+        finally:
+            for receiver in receivers:
+                signals.worker_process_loop_init.disconnect(receiver)
+        assert not thread.is_alive()
+        assert result['exit'] == EX_OK
+        assert events == ['async', 'sync']
+        assert readies(worker.outq.messages) == {1: (True, 'x')}
+
+    def test_loop_init_timeout(self, worker, caplog):
+        worker.loop_init_timeout = 0.2
+        events = []
+
+        async def hangs(**kwargs):
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                events.append('cancelled')
+                raise
+
+        def skipped(**kwargs):
+            events.append('skipped handler ran')
+
+        receivers = [hangs, skipped]
+        for receiver in receivers:
+            signals.worker_process_loop_init.connect(receiver, weak=False)
+        try:
+            workloop, thread, result = start_loop(worker)
+            worker.send_task(1, run_awaited, sleep_and_return, 0, 'x')
+            worker.send_sentinel()
+            thread.join(5)
+        finally:
+            for receiver in receivers:
+                signals.worker_process_loop_init.disconnect(receiver)
+        assert not thread.is_alive()
+        assert events == ['cancelled']
+        assert readies(worker.outq.messages) == {1: (True, 'x')}
+        assert 'did not finish within 0.2 seconds' in caplog.text
+
+    def test_shutdown_sentinel_during_loop_init(self, worker):
+        worker._shutdown = threading.Event()
+
+        async def on_init(**kwargs):
+            worker._shutdown.set()
+            await asyncio.sleep(0.3)
+
+        signals.worker_process_loop_init.connect(on_init, weak=False)
+        try:
+            workloop, thread, result = start_loop(worker)
+            thread.join(5)
+        finally:
+            signals.worker_process_loop_init.disconnect(on_init)
+        assert not thread.is_alive()
+        assert result['exit'] == EX_OK
+
     def test_awaiter_in_loop_thread_raises(self, worker):
         async def nested():
             coro = sleep_and_return(0, 1)
@@ -549,13 +669,13 @@ class test_AsyncWorker:
             q._reader.fileno.return_value = 10
             q._writer.fileno.return_value = 11
         return aioworker.AsyncWorker(inq, outq, synq, capacity=7,
-                                     block_warning=0.5)
+                                     block_warning=0.5, loop_init_timeout=3)
 
     def test_reduce_keeps_options(self):
         w = self.make_worker()
         fun, args = w.__reduce__()
         assert fun.keywords == {'capacity': 7, 'block_warning': 0.5,
-                                'memory_limit': None}
+                                'memory_limit': None, 'loop_init_timeout': 3}
         assert fun.func is aioworker.AsyncWorker
 
     def test_after_fork_ignores_soft_timeout_signal(self):
@@ -621,7 +741,8 @@ class test_AsyncAsynPool:
         assert apool.capacity == 2
         assert apool.sched_strategy == aiopool.SCHED_STRATEGY_FAIR
         assert apool.Worker.keywords == {'capacity': 2, 'block_warning': 1.0,
-                                         'memory_limit': None}
+                                         'memory_limit': None,
+                                         'loop_init_timeout': 4.0}
         assert apool.recycle_timeout == 30.0
         assert apool._timeout_handler.pool is apool
         assert all(q[2] is not None for q in apool._queues)
@@ -772,6 +893,49 @@ class test_AsyncAsynPool:
         apool._cancel_terminated = Mock()
         apool.terminate_job(4242, 9)
         apool._cancel_terminated.assert_called_once_with(proc)
+
+    def test_close_sends_deferred_cancels(self, apool):
+        # Cold shutdown: terminate_job defers to the hub, then the pool is
+        # closed and joined without the hub running.
+        apool._hub = Mock(name='hub')
+        proc = FakeProc(5, pid=4242)
+        apool._pool = [proc]
+        job = ApplyResult(apool._cache, None)
+        proc._aio_jobs.add(job._job)
+        apool.send_cancel = Mock()
+        apool.terminate_job(4242, 15)
+        job.terminate(15)
+        apool.close()
+        apool.send_cancel.assert_called_once_with(
+            proc, job._job, aioworker.CANCEL_TERMINATE, 15)
+        apool.send_cancel.reset_mock()
+        apool.close()
+        apool.send_cancel.assert_not_called()
+
+    def test_close_after_warm_shutdown_sends_deferred_cancels(self, apool):
+        # A cold shutdown that interrupts a warm one: the pool is closed.
+        apool._hub = Mock(name='hub')
+        proc = FakeProc(5, pid=4242)
+        apool._pool = [proc]
+        job = ApplyResult(apool._cache, None)
+        proc._aio_jobs.add(job._job)
+        apool.send_cancel = Mock()
+        apool.close()
+        apool.terminate_job(4242, 15)
+        job.terminate(15)
+        apool.close()
+        apool.send_cancel.assert_called_once_with(
+            proc, job._job, aioworker.CANCEL_TERMINATE, 15)
+
+    def test_control_backlog_without_hub(self, apool):
+        proc = FakeProc(5)
+        apool._pool = [proc]
+        apool._write_control = Mock(return_value=False)
+        apool.send_control(proc, (aioworker.STOP,))
+        assert proc in apool._control_backlog
+        apool._write_control.return_value = True
+        apool.close()
+        assert proc not in apool._control_backlog
 
     def test_send_control_writes_frames(self, apool):
         pipe = Pipe()
@@ -1324,6 +1488,14 @@ class test_TaskPool:
         sync.restart.assert_called_once_with()
         async_.restart.assert_called_once_with()
         sync.apply_async.assert_called_once()
+
+    def test_flush_after_stop(self, composite):
+        self.started(composite)
+        sync, async_ = composite._pool, composite._async
+        composite._pool = composite._async = None
+        composite.flush()
+        sync.flush.assert_called_once_with()
+        async_.flush.assert_called_once_with()
 
     def test_register_with_event_loop_multiplexes_writes(self, composite):
         self.started(composite)

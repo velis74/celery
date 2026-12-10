@@ -94,6 +94,11 @@ class Worker:
             destination=[self.node], timeout=3).stats() or {}
         return replies[self.node]['pool']
 
+    def active(self):
+        replies = tasks.app.control.inspect(
+            destination=[self.node], timeout=3).active() or {}
+        return replies.get(self.node, [])
+
     def read_log(self):
         return self.log.read_text(errors='replace')
 
@@ -359,6 +364,39 @@ def test_warm_shutdown_finishes_in_flight_jobs(make_worker):
     assert time.monotonic() - start < 15
     assert not w.leftover
     assert all(state == 'SUCCESS' for state, _ in results(rs, timeout=10))
+
+
+@pytest.mark.parametrize('signals', [
+    [signal.SIGQUIT],
+    [signal.SIGTERM, signal.SIGQUIT],  # cold shutdown during a warm one
+    [signal.SIGINT, signal.SIGINT],  # Ctrl+C twice
+])
+def test_cold_shutdown_cancels_in_flight_jobs(make_worker, signals):
+    w = make_worker('-c', '1', '--aconcurrency=2')
+    rs = [w.send(tasks.asleep, 30) for _ in range(2)]
+    # A request is cancelled once its process has accepted it.
+    deadline = time.monotonic() + 10
+    while len(w.active()) < 2:
+        assert time.monotonic() < deadline
+        time.sleep(0.1)
+    start = time.monotonic()
+    for signum in signals:
+        w.proc.send_signal(signum)
+        time.sleep(1)
+    w.proc.wait(WORKER_STOP_TIMEOUT)
+    assert time.monotonic() - start < 10
+    assert 'Error on terminating' not in w.read_log()
+    assert all(r.state != 'SUCCESS' for r in rs)
+
+
+def test_loop_signals(make_worker, tmp_path, monkeypatch):
+    log = tmp_path / 'loop-client.log'
+    monkeypatch.setenv('ASYNC_TEST_LOOP_CLIENT_LOG', str(log))
+    w = make_worker('-c', '1', '--aconcurrency=2')
+    (state, (bound, pid)), = results([w.send(tasks.aloop_client)])
+    assert state == 'SUCCESS' and bound
+    assert w.stop() == 0
+    assert log.read_text().split() == [str(pid)]
 
 
 def test_worker_without_aconcurrency(make_worker):

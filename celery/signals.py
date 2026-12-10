@@ -19,7 +19,8 @@ __all__ = (
     'task_received', 'task_rejected', 'task_unknown',
     'task_retry', 'task_failure', 'task_revoked', 'celeryd_init',
     'celeryd_after_setup', 'worker_init', 'worker_before_create_process',
-    'worker_process_init', 'worker_process_shutdown', 'worker_ready',
+    'worker_process_init', 'worker_process_shutdown',
+    'worker_process_loop_init', 'worker_process_loop_shutdown', 'worker_ready',
     'worker_shutdown', 'worker_shutting_down', 'setup_logging',
     'after_setup_logger', 'after_setup_task_logger', 'beat_init',
     'beat_embedded_init', 'heartbeat_sent', 'eventlet_pool_started',
@@ -109,6 +110,14 @@ worker_init = Signal(name='worker_init')
 worker_before_create_process = Signal(name="worker_before_create_process")
 worker_process_init = Signal(name='worker_process_init')
 worker_process_shutdown = Signal(name='worker_process_shutdown')
+worker_process_loop_init = Signal(
+    name='worker_process_loop_init',
+    providing_args={'pid'},
+)
+worker_process_loop_shutdown = Signal(
+    name='worker_process_loop_shutdown',
+    providing_args={'pid'},
+)
 worker_ready = Signal(name='worker_ready')
 worker_shutdown = Signal(name='worker_shutdown')
 worker_shutting_down = Signal(name='worker_shutting_down')

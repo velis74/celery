@@ -36,7 +36,7 @@ from billiard.queues import _SimpleQueue
 from celery.utils.log import get_logger
 
 from .aioworker import CANCEL, CANCEL_HARD, CANCEL_SOFT, CANCEL_TERMINATE, RECYCLE_REQUEST, STOP, AsyncWorker
-from .asynpool import SCHED_STRATEGY_FAIR, AsynPool, ResultHandler
+from .asynpool import PROC_ALIVE_TIMEOUT, SCHED_STRATEGY_FAIR, AsynPool, ResultHandler
 
 __all__ = ('AsyncAsynPool',)
 
@@ -130,9 +130,13 @@ class AsyncAsynPool(AsynPool):
         # the same time and never exit on their own.
         self.max_tasks_per_child = kwargs.pop('maxtasksperchild', None)
         self.max_memory_per_child = kwargs.pop('max_memory_per_child', None)
+        proc_alive_timeout = kwargs.get('proc_alive_timeout')
         self.Worker = partial(AsyncWorker, capacity=capacity,
                               block_warning=block_warning,
-                              memory_limit=self.max_memory_per_child)
+                              memory_limit=self.max_memory_per_child,
+                              loop_init_timeout=(
+                                  PROC_ALIVE_TIMEOUT if proc_alive_timeout is None
+                                  else proc_alive_timeout))
         kwargs['sched_strategy'] = SCHED_STRATEGY_FAIR
         super().__init__(processes, *args, **kwargs)
         if self._timeout_handler is not None:
@@ -451,6 +455,16 @@ class AsyncAsynPool(AsynPool):
         else:
             self._hub.call_soon(self._cancel_terminated, proc)
 
+    def close(self):
+        # A cold shutdown terminates its requests and then joins the pool
+        # without running the hub, also when it interrupts a warm shutdown,
+        # so their deferred cancels and control backlogs are sent here.
+        for proc in list(self._pool):
+            self._cancel_terminated(proc)
+            if proc in self._control_backlog:
+                self._flush_control(proc)
+        super().close()
+
     def _cancel_terminated(self, proc):
         for job_id in tuple(proc._aio_jobs):
             job = self._cache.get(job_id)
@@ -478,7 +492,8 @@ class AsyncAsynPool(AsynPool):
         if self._write_control(proc, backlog):
             return
         self._control_backlog[proc] = backlog
-        self._hub.add_writer(proc.synqW_fd, self._flush_control, proc)
+        if self._hub is not None:
+            self._hub.add_writer(proc.synqW_fd, self._flush_control, proc)
 
     def _write_control(self, proc, backlog):
         """Write ``backlog``; return true when nothing is left."""
@@ -505,7 +520,8 @@ class AsyncAsynPool(AsynPool):
         backlog = self._control_backlog.get(proc)
         if backlog is None or self._write_control(proc, backlog):
             self._control_backlog.pop(proc, None)
-            self._hub.remove_writer(proc.synqW_fd)
+            if self._hub is not None:
+                self._hub.remove_writer(proc.synqW_fd)
 
     def process_info(self):
         """In-flight jobs of each process."""

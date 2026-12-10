@@ -14,6 +14,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import errno
+import inspect
 import os
 import pickle
 import queue
@@ -30,9 +31,11 @@ from billiard.einfo import ExceptionInfo
 from billiard.exceptions import SoftTimeLimitExceeded, Terminated, TimeLimitExceeded
 from billiard.pool import ACK, EX_OK, EX_RECYCLE, READY, TASK, MaybeEncodingError
 
+from celery import signals
 from celery.app.trace import get_task_awaiter, set_task_awaiter
 from celery.utils.log import get_logger
 
+from . import prefork
 from .asynpool import Worker
 
 __all__ = (
@@ -269,6 +272,8 @@ class AsyncWorkloop:
         self.synqW_fd = worker.synqW_fd
         self.jobs = {}
         self.accepting = True
+        # True while the loop reads jobs: the loop signals run outside it.
+        self.serving = False
         self.exitcode = EX_OK
         self.memory_limit = getattr(worker, 'memory_limit', None)
         self.memory_reported = False
@@ -303,17 +308,25 @@ class AsyncWorkloop:
             watchdog.start()
         clean = False
         try:
+            loop.call_soon(self._heartbeat)
+            loop.run_until_complete(self.send_loop_signal(
+                signals.worker_process_loop_init,
+                timeout=self.worker.loop_init_timeout))
             self._add_reader(self.worker.inq._reader.fileno(),
                              self.on_task_messages)
             if self.worker.synq is not None:
                 self._add_reader(self.worker.synq._reader.fileno(),
                                  self.on_control_messages)
-            loop.call_soon(self._heartbeat)
+            self.serving = True
             loop.run_forever()
             while self.accepting or self.jobs:
                 logger.error('A task stopped the event loop of process %s; '
                              'restarting it.', self.pid)
                 loop.run_forever()
+            self.serving = False
+            self._remove_readers()
+            loop.run_until_complete(
+                self.send_loop_signal(signals.worker_process_loop_shutdown))
             clean = True
         finally:
             set_task_awaiter(previous_awaiter)
@@ -324,6 +337,36 @@ class AsyncWorkloop:
             self.writer.stop(None if clean else self.writer_stop_timeout)
             loop.close()
         return self.exitcode
+
+    async def send_loop_signal(self, signal_, timeout=None):
+        """Send ``signal_``: call each handler and await what it returns.
+
+        Handlers run one after another, in the order they were connected.
+        An exception raised by a handler is logged. Once ``timeout`` seconds
+        have passed, the awaited handler is cancelled and the handlers after
+        it are skipped.
+        """
+        sender = prefork._process_hostname
+        deadline = None if timeout is None else monotonic() + timeout
+        for receiver in signal_._live_receivers(sender):
+            try:
+                response = receiver(signal=signal_, sender=sender,
+                                    pid=self.pid)
+                if inspect.isawaitable(response):
+                    await asyncio.wait_for(
+                        response,
+                        None if deadline is None else max(deadline - monotonic(), 0))
+                elif deadline is not None and monotonic() > deadline:
+                    raise asyncio.TimeoutError()
+            except (Exception, asyncio.CancelledError) as exc:  # pylint: disable=broad-except
+                if (isinstance(exc, asyncio.TimeoutError) and
+                        deadline is not None and monotonic() >= deadline):
+                    logger.error('Handlers of %s in process %s did not '
+                                 'finish within %s seconds; the rest are '
+                                 'skipped.', signal_.name, self.pid, timeout)
+                    return
+                logger.exception('Signal handler %r raised: %r',
+                                 receiver, exc)
 
     def _add_reader(self, fd, callback):
         os.set_blocking(fd, False)
@@ -359,7 +402,7 @@ class AsyncWorkloop:
     def _heartbeat(self):
         self.last_beat = monotonic()
         sentinel = self.worker._shutdown
-        if sentinel is not None and sentinel.is_set():
+        if self.serving and sentinel is not None and sentinel.is_set():
             self.stop_accepting()
         self.loop.call_later(self.heartbeat_interval, self._heartbeat)
 
@@ -528,17 +571,19 @@ class AsyncWorker(Worker):
     Workloop = AsyncWorkloop
 
     def __init__(self, *args, capacity=1, block_warning=1.0,
-                 memory_limit=None, **kwargs):
+                 memory_limit=None, loop_init_timeout=None, **kwargs):
         self.capacity = capacity
         self.block_warning = block_warning
         self.memory_limit = memory_limit
+        self.loop_init_timeout = loop_init_timeout
         super().__init__(*args, **kwargs)
 
     def __reduce__(self):
         cls, args = super().__reduce__()
         return partial(cls, capacity=self.capacity,
                        block_warning=self.block_warning,
-                       memory_limit=self.memory_limit), args
+                       memory_limit=self.memory_limit,
+                       loop_init_timeout=self.loop_init_timeout), args
 
     def after_fork(self):
         super().after_fork()
