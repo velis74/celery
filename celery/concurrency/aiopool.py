@@ -453,10 +453,12 @@ class AsyncAsynPool(AsynPool):
 
     def close(self):
         # A cold shutdown terminates its requests and then joins the pool
-        # without running the hub, so their deferred cancels are sent here.
-        if self._state == RUN:
-            for proc in list(self._pool):
-                self._cancel_terminated(proc)
+        # without running the hub, also when it interrupts a warm shutdown,
+        # so their deferred cancels and control backlogs are sent here.
+        for proc in list(self._pool):
+            self._cancel_terminated(proc)
+            if proc in self._control_backlog:
+                self._flush_control(proc)
         super().close()
 
     def _cancel_terminated(self, proc):
@@ -486,7 +488,8 @@ class AsyncAsynPool(AsynPool):
         if self._write_control(proc, backlog):
             return
         self._control_backlog[proc] = backlog
-        self._hub.add_writer(proc.synqW_fd, self._flush_control, proc)
+        if self._hub is not None:
+            self._hub.add_writer(proc.synqW_fd, self._flush_control, proc)
 
     def _write_control(self, proc, backlog):
         """Write ``backlog``; return true when nothing is left."""
@@ -513,7 +516,8 @@ class AsyncAsynPool(AsynPool):
         backlog = self._control_backlog.get(proc)
         if backlog is None or self._write_control(proc, backlog):
             self._control_backlog.pop(proc, None)
-            self._hub.remove_writer(proc.synqW_fd)
+            if self._hub is not None:
+                self._hub.remove_writer(proc.synqW_fd)
 
     def process_info(self):
         """In-flight jobs of each process."""

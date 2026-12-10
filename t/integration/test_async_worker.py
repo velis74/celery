@@ -366,7 +366,12 @@ def test_warm_shutdown_finishes_in_flight_jobs(make_worker):
     assert all(state == 'SUCCESS' for state, _ in results(rs, timeout=10))
 
 
-def test_cold_shutdown_cancels_in_flight_jobs(make_worker):
+@pytest.mark.parametrize('signals', [
+    [signal.SIGQUIT],
+    [signal.SIGTERM, signal.SIGQUIT],  # cold shutdown during a warm one
+    [signal.SIGINT, signal.SIGINT],  # Ctrl+C twice
+])
+def test_cold_shutdown_cancels_in_flight_jobs(make_worker, signals):
     w = make_worker('-c', '1', '--aconcurrency=2')
     rs = [w.send(tasks.asleep, 30) for _ in range(2)]
     # A request is cancelled once its process has accepted it.
@@ -375,7 +380,9 @@ def test_cold_shutdown_cancels_in_flight_jobs(make_worker):
         assert time.monotonic() < deadline
         time.sleep(0.1)
     start = time.monotonic()
-    w.proc.send_signal(signal.SIGQUIT)
+    for signum in signals:
+        w.proc.send_signal(signum)
+        time.sleep(1)
     w.proc.wait(WORKER_STOP_TIMEOUT)
     assert time.monotonic() - start < 10
     assert 'Error on terminating' not in w.read_log()

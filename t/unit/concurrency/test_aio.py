@@ -851,6 +851,31 @@ class test_AsyncAsynPool:
         apool.close()
         apool.send_cancel.assert_not_called()
 
+    def test_close_after_warm_shutdown_sends_deferred_cancels(self, apool):
+        # A cold shutdown that interrupts a warm one: the pool is closed.
+        apool._hub = Mock(name='hub')
+        proc = FakeProc(5, pid=4242)
+        apool._pool = [proc]
+        job = ApplyResult(apool._cache, None)
+        proc._aio_jobs.add(job._job)
+        apool.send_cancel = Mock()
+        apool.close()
+        apool.terminate_job(4242, 15)
+        job.terminate(15)
+        apool.close()
+        apool.send_cancel.assert_called_once_with(
+            proc, job._job, aioworker.CANCEL_TERMINATE, 15)
+
+    def test_control_backlog_without_hub(self, apool):
+        proc = FakeProc(5)
+        apool._pool = [proc]
+        apool._write_control = Mock(return_value=False)
+        apool.send_control(proc, (aioworker.STOP,))
+        assert proc in apool._control_backlog
+        apool._write_control.return_value = True
+        apool.close()
+        assert proc not in apool._control_backlog
+
     def test_send_control_writes_frames(self, apool):
         pipe = Pipe()
         try:

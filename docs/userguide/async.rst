@@ -608,8 +608,9 @@ On warm shutdown (:data:`signal.SIGTERM`), async processes stop taking new
 tasks and exit once their running tasks have finished. The worker waits for
 both kinds of processes.
 
-On cold shutdown (:data:`signal.SIGQUIT`), the coroutines of running async
-tasks are cancelled with :exc:`~billiard.exceptions.Terminated`, as with
+On cold shutdown (:data:`signal.SIGQUIT`, or a second :kbd:`Control-c`),
+also during a warm shutdown, the coroutines of running async tasks are
+cancelled with :exc:`~billiard.exceptions.Terminated`, as with
 ``revoke(terminate=True)``, and the worker cancels the tasks as it cancels
 those of prefork processes.
 
