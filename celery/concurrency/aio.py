@@ -60,6 +60,11 @@ class TaskTypeSemaphore:
         return f'<{type(self).__name__}: {self.sync_semaphore!r} {self.async_semaphore!r}>'
 
 
+def _flush_pools(*pools):
+    for pool in pools:
+        pool.flush()
+
+
 class TaskPool(prefork.TaskPool):
     """Prefork pool that runs ``async def`` tasks in asyncio processes.
 
@@ -135,7 +140,9 @@ class TaskPool(prefork.TaskPool):
         self.on_apply = self._apply
         self.maintain_pool = self._maintain_pools
         self.terminate_job = self._terminate_job
-        self.flush = self._flush
+        # Bound to the pools themselves, as prefork binds ``flush``: the
+        # consumer flushes after a cold shutdown has stopped the pool.
+        self.flush = partial(_flush_pools, self._pool, self._async)
 
     def _apply(self, target, args, kwargs, **options):
         part = self._pool
@@ -151,10 +158,6 @@ class TaskPool(prefork.TaskPool):
         if self._async is not None and self._async.owns_pid(pid):
             return self._async.terminate_job(pid, signal)
         return self._pool.terminate_job(pid, signal)
-
-    def _flush(self):
-        self._pool.flush()
-        self._async.flush()
 
     def restart(self):
         self._pool.restart()

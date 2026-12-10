@@ -1325,6 +1325,14 @@ class test_TaskPool:
         async_.restart.assert_called_once_with()
         sync.apply_async.assert_called_once()
 
+    def test_flush_after_stop(self, composite):
+        self.started(composite)
+        sync, async_ = composite._pool, composite._async
+        composite._pool = composite._async = None
+        composite.flush()
+        sync.flush.assert_called_once_with()
+        async_.flush.assert_called_once_with()
+
     def test_register_with_event_loop_multiplexes_writes(self, composite):
         self.started(composite)
         sync, async_ = composite._pool, composite._async
